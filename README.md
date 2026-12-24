@@ -36,6 +36,29 @@ Open [localhost:5000](http://localhost:5000). The [Flask app](app.py) trains the
 
 Compare the labels, then remove the urgency and punctuation from the second example. The result shows how the classifier responds to changes in wording.
 
-## Evaluation limits
+## Reproduce the evaluation
 
-The current training script fits TF-IDF before the stratified 80/20 split. That lets the held-out messages influence the vocabulary and term weights. For a clean evaluation, split the raw messages first, fit the vectorizer on the training set alone, and transform the test set with that fitted vectorizer. Measure precision, recall and false positives on the final combined classifier.
+Run this from the repository root after installing the dependencies. The command prints the class report and confusion matrix, then exits without starting the interactive prompt.
+
+```bash
+python main.py --evaluate
+```
+
+The dataset has 5,572 rows. After lowercasing, removing punctuation and normalising whitespace, 5,130 distinct messages remain. The script checks for conflicting labels and keeps one copy of each message before a stratified 80/20 split (seed 42). It fits the TF-IDF vocabulary and term weights on the 4,104 training messages only. The 1,026 test messages use the same combined score and threshold as the app.
+
+### Held-out results
+
+| Actual label | Predicted legitimate | Predicted spam |
+| --- | ---: | ---: |
+| Legitimate | 899 | 1 |
+| Spam | 24 | 102 |
+
+The detector flagged 103 messages, of which 102 were spam (**99.03% precision**). It caught 102 of 126 spam messages (**80.95% recall**). The 24 missed spam messages are the main source of errors.
+
+| Metric | Result |
+| --- | ---: |
+| Accuracy | 97.56% |
+| Spam F1 | 0.8908 |
+| ROC AUC | 0.9959 |
+
+These figures describe one split of the bundled dataset with scikit-learn 1.7.2. Similar messages can still differ by a few words. Performance on new inbox traffic may differ, and the displayed score is a heuristic.

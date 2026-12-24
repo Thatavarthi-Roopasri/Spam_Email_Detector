@@ -1,11 +1,11 @@
 import pandas as pd
 import string
 import re
-from sklearn.pipeline import Pipeline
-from sklearn.feature_extraction.text import TfidfVectorizer, CountVectorizer
+import sys
+from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.model_selection import train_test_split
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, classification_report, roc_auc_score
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, roc_auc_score
 import numpy as np
 
 # Define spam indicators
@@ -66,106 +66,74 @@ def extract_features(text):
     }
     return pd.Series(features)
 
-def load_and_train_model():
-    try:
-        # Load the dataset
-        df = pd.read_csv('spam.csv', encoding='latin-1')
-        df = df.rename(columns={'v1': 'label', 'v2': 'text'})
-        
-        # Convert labels to binary
-        df['label'] = df['label'].map({'ham': 0, 'spam': 1})
-        
-        # Clean the text data
-        df['cleaned_text'] = df['text'].apply(enhanced_clean_text)
-        
-        # Extract additional features
-        feature_df = df['text'].apply(extract_features)
-        
-        # Create TF-IDF features
-        tfidf = TfidfVectorizer(
-            max_features=5000,
-            ngram_range=(1, 3),
-            stop_words='english',
-            min_df=2
-        )
-        text_features = tfidf.fit_transform(df['cleaned_text'])
-        
-        # Combine all features
-        X = np.hstack([
-            text_features.toarray(),
-            feature_df.values
-        ])
-        y = df['label'].values
-        
-        # Split the data
-        X_train, X_test, y_train, y_test = train_test_split(
-            X, y, test_size=0.2, random_state=42, stratify=y
-        )
-        
-        # Train Random Forest model
-        model = RandomForestClassifier(
-            n_estimators=200,
-            max_depth=20,
-            min_samples_split=5,
-            min_samples_leaf=2,
-            class_weight='balanced',
-            random_state=42,
-            n_jobs=-1
-        )
-        
-        # Train the model
-        model.fit(X_train, y_train)
-        
-        # Evaluate the model
-        y_pred = model.predict(X_test)
-        y_pred_proba = model.predict_proba(X_test)[:, 1]
-        
-        print("\n📊 Model Performance:")
-        print(f"Accuracy: {accuracy_score(y_test, y_pred):.2f}")
-        print(f"ROC-AUC Score: {roc_auc_score(y_test, y_pred_proba):.2f}")
-        print("\nClassification Report:")
-        print(classification_report(y_test, y_pred))
-        
-        return model, tfidf, feature_df.columns
-    
-    except FileNotFoundError:
-        print("❌ Error: spam.csv file not found!")
-        raise
-    except Exception as e:
-        print(f"❌ Error during model training: {str(e)}")
-        raise
+DEFAULT_THRESHOLD = 0.5
 
-def predict_message(msg, model, vectorizer, feature_columns, threshold=0.5):
-    # Clean the message
-    cleaned_msg = enhanced_clean_text(msg)
-    
-    # Extract features
-    features = extract_features(msg)
-    
-    # Get TF-IDF features
-    text_features = vectorizer.transform([cleaned_msg]).toarray()
-    
-    # Combine features
-    X = np.hstack([
-        text_features,
-        features.values.reshape(1, -1)
-    ])
-    
-    # Get model prediction
-    model_prob = model.predict_proba(X)[0][1]
-    
-    # Get rule-based spam score
-    spam_score = calculate_spam_score(msg)
-    
-    # Combine scores (80% model, 20% rules)
-    combined_score = (0.8 * model_prob) + (0.2 * spam_score)
-    
+
+def split_messages(df):
+    """Keep each normalised message on only one side of the split."""
+    data = df[['v1', 'v2']].rename(columns={'v1': 'label', 'v2': 'text'}).copy()
+    data['label'] = data['label'].map({'ham': 0, 'spam': 1})
+    if data.isna().any().any():
+        raise ValueError("Expected a message and a ham or spam label on every row.")
+    data['cleaned'] = data['text'].map(enhanced_clean_text)
+    if data.groupby('cleaned')['label'].nunique().gt(1).any():
+        raise ValueError("Conflicting labels for the same normalised message.")
+    data = data.drop_duplicates('cleaned')
+    return train_test_split(
+        data, test_size=0.2, random_state=42, stratify=data['label']
+    )
+
+
+def score_messages(messages, model, vectorizer, feature_columns):
+    """Use the same features and blended score for evaluation and the app."""
+    texts = pd.Series(messages, dtype=str)
+    words = vectorizer.transform(texts.map(enhanced_clean_text))
+    features = texts.apply(extract_features).loc[:, feature_columns]
+    X = np.hstack([words.toarray(), features.to_numpy()])
+    probabilities = model.predict_proba(X)[:, 1]
+    rules = texts.map(calculate_spam_score).to_numpy()
+    return 0.8 * probabilities + 0.2 * rules
+
+
+def load_and_train_model(evaluate=False):
+    raw = pd.read_csv('spam.csv', encoding='latin-1')
+    train, test = split_messages(raw)
+    tfidf = TfidfVectorizer(
+        max_features=5000, ngram_range=(1, 3), stop_words='english', min_df=2
+    )
+    words = tfidf.fit_transform(train['cleaned'])
+    features = train['text'].apply(extract_features)
+    X_train = np.hstack([words.toarray(), features.to_numpy()])
+    model = RandomForestClassifier(
+        n_estimators=200, max_depth=20, min_samples_split=5,
+        min_samples_leaf=2, class_weight='balanced', random_state=42, n_jobs=-1
+    )
+    model.fit(X_train, train['label'])
+    del X_train
+
+    if evaluate:
+        scores = score_messages(test['text'], model, tfidf, features.columns)
+        predicted = (scores > DEFAULT_THRESHOLD).astype(int)
+        truth = test['label']
+        print(f"Rows: {len(raw)} | Train: {len(train)} | Test: {len(test)}")
+        print(f"Accuracy: {accuracy_score(truth, predicted):.4f}")
+        print(f"ROC-AUC: {roc_auc_score(truth, scores):.4f}")
+        print(classification_report(truth, predicted, labels=[0, 1],
+                                    target_names=['ham', 'spam'], digits=4,
+                                    zero_division=0))
+        print("Confusion matrix (rows: actual, columns: predicted; ham, spam)")
+        print(confusion_matrix(truth, predicted, labels=[0, 1]))
+
+    return model, tfidf, features.columns
+
+
+def predict_message(msg, model, vectorizer, feature_columns, threshold=DEFAULT_THRESHOLD):
+    combined_score = score_messages([msg], model, vectorizer, feature_columns)[0]
     confidence = round(combined_score * 100, 2)
-    
     if combined_score > threshold:
         return f"🔴 Spam (Confidence: {confidence}%)"
-    else:
-        return f"🟢 Ham (Confidence: {100-confidence}%)"
+    return f"🟢 Ham (Confidence: {100-confidence}%)"
+
 
 def main():
     print("\n🤖 Welcome to Enhanced Spam Detector")
@@ -173,7 +141,7 @@ def main():
     
     try:
         print("\n🔄 Loading and training the model...")
-        model, vectorizer, feature_columns = load_and_train_model()
+        model, vectorizer, feature_columns = load_and_train_model(evaluate=True)
         
         print("\n✨ Model loaded successfully!")
         print("--------------------------------")
@@ -209,6 +177,9 @@ def main():
         print("Please ensure spam.csv file is present and try again.")
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--evaluate"]:
+        load_and_train_model(evaluate=True)
+        sys.exit(0)
     try:
         main()
     except KeyboardInterrupt:
